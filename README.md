@@ -1,41 +1,92 @@
-# Projecting Coralscapes Segmentations onto 3D Point Clouds
+# CoralscapesV2 to 3D
 
-![Example Point Cloud](example.gif)
+Turn overlapping reef photos into a 3D point cloud colored by the legacy 39-class
+[CoralscapesV2 DINOv3 ViT-L model](https://huggingface.co/EPFL-ECEO/coralscapesv2-dinov3-vitl-lora-dpt).
 
-This is a quick and dirty small demo repository showing how the segmentations from [the Coralscapes dataset](https://josauder.github.io/coralscapes/) (Sauder et al. 2025) can be used to enrich photogrammetric 3D point clouds with semantic information.
+## Quick start
 
-## Pre-requisites:
+1. On GitHub, select **Code → Download ZIP** and unzip the project. Install
+   [uv](https://docs.astral.sh/uv/getting-started/installation/), then open a
+   terminal in the unzipped project folder. The project installs Python 3.12,
+   PyTorch, and the [official PyCOLMAP wheels](https://colmap.github.io/pycolmap/index.html)
+   automatically. GLOMAP is included in COLMAP's global mapper.
+2. Sign into Hugging Face and request access to the
+   [DINOv3 ViT-L encoder](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m).
+   Once access is granted, run the command below and choose **Log in with
+   your browser**. You can also paste a [read token](https://huggingface.co/settings/tokens)
+   from the same account. You only need to do this once.
 
-### Dependencies
-Make sure you have [GLOMAP](https://github.com/colmap/glomap) installed.
+   ```sh
+   uv run --locked hf auth login
+   ```
 
-Install dependencies:
-```pip install torch scipy open3d pandas transformers numpy```
+3. Put your photos in one folder, or try the
+   [example reef photos](https://drive.google.com/drive/folders/1RyCoHPysVLTePbG4AVWc1VjT8el2suUJ?usp=sharing).
+   Start with sharp, well-lit photos with a lot of overlap between views. Replace
+   the quoted path with your photo folder and keep the quotes.
 
-### Images
+   ```sh
+   uv run --locked main.py --images "/path/to/reef photos"
+   ```
 
-Either choose your own image folder, or download the example images from [here](https://drive.google.com/drive/folders/1RyCoHPysVLTePbG4AVWc1VjT8el2suUJ?usp=sharing)! These images should be amenable to 3D reconstruction via Structure-from-Motion, so [ideally downward facing, high overlap, and good visibility](https://besjournals.onlinelibrary.wiley.com/doi/full/10.1111/2041-210X.13476).
+   The first run downloads the model files, about 2.5 GB, and caches them for
+   later runs. The terminal prints the location of the finished cloud under
+   `coralscapes-output/`. Open `point_cloud.ply` in
+   [CloudCompare](https://www.cloudcompare.org/) or [MeshLab](https://www.meshlab.net/).
+   The companion `point_cloud.csv` has original RGB, semantic and blended
+   colors, and a CoralscapesV2 class ID and name for each point.
 
-## Running
-The script will simply align the images using GLOMAP, run dense MVS with COLMAP, and then project the segmentations into the dense point cloud. Simply put in the correct paths and run:
+## Dense and sparse point clouds
 
-```python3 main.py --images /path/to/image/folder --workspace /path/to/tmp/folder```
+The quick start targets Apple Silicon Macs running macOS 14 or later, x64
+Windows, and x64 Linux with glibc 2.28 or later. The default picks dense
+reconstruction when GPU-enabled COLMAP is available. Otherwise it labels the
+sparser set of 3D points that COLMAP can triangulate from matching features.
 
-After running, the point cloud should appear in the workspace folder, and you can visualize it with CloudCompare etc.
+- **Linux with a compatible NVIDIA GPU.** The included CUDA 12 PyCOLMAP wheel
+  supplies dense stereo. Install a driver that supports CUDA 12.8, then use the
+  quick-start command.
+- **Windows with a compatible NVIDIA GPU.** For a dense cloud, unzip the
+  [official CUDA build of COLMAP](https://github.com/colmap/colmap/releases/download/4.2.1/colmap-x64-windows-cuda.zip).
+  Pass the path to its `colmap.exe` with `--colmap` if it is outside your PATH.
+  For example, in PowerShell:
+
+  ```powershell
+  uv run --locked main.py --images "C:\Reef photos" --mode dense --colmap "C:\COLMAP\bin\colmap.exe"
+  ```
+
+- **Macs and computers without a supported GPU.** The default builds a sparse
+  cloud. Add `--mode sparse` on any platform to choose it explicitly, or
+  `--mode dense` to require dense reconstruction.
+
+Use `--workspace "path/to/new output folder"` to choose where to save the
+result. You can also re-label an existing COLMAP dense workspace that contains
+`images/`, `sparse/`, and geometric depth maps under `stereo/depth_maps/`:
+
+```sh
+uv run --locked main.py --dense-workspace "/path/to/existing/dense"
+```
+
+The class names and colors come from the
+[official legacy palette](https://huggingface.co/EPFL-ECEO/coralscapesv2-dinov3-vitl-lora-dpt#classes-and-colors).
+The projection omits fish, people, background, and unlabeled points.
 
 ## Citation
 
-If you use this in your work, please cite:
+Please cite [CoralscapesV2](https://josauder.github.io/coralscapesv2/) if you
+use this project in your work.
 
-```Sauder, Jonathan, et al. "The Coralscapes Dataset: Semantic Scene Understanding in Coral Reefs." International Conference on Computer Vision (ICCV) Joint Workshop on Marine Vision 2025.```    
-
-or for bibtex:
-
-```
-@inproceedings{sauder2025coralscapesdatasetsemanticscene,
-  title={The Coralscapes Dataset: Semantic Scene Understanding in Coral Reefs},
-  author={Jonathan Sauder and Viktor Domazetoski and Guilhem Banc-Prandi and Gabriela Perna and Anders Meibom and Devis Tuia},
-  booktitle={Proceedings of the International Conference on Computer Vision Joint Workshop on Marine Vision},
-  year={2025}
+```bibtex
+@inproceedings{sauder2026coralscapesv2,
+  title={CoralscapesV2: Panoptic and Fine-Grained Visual Scene Understanding in Coral Reefs},
+  author={Sauder, Jonathan and Ruckli, Thomas and Strodomskyt{\.e}, Gabriel{\.e}
+    and Abdallah, Ibrahim Souleiman and Abdi, Rahma Hassan and Awaleh, Djama Goumaneh
+    and Farah, Mohamed Houssein and Nour, Moustapha and Saad, Osama Sharhubil
+    and Altaib, Mustafa Mohammed Khalafallah and Kteifan, Maysoon and Alsoqi, Farah
+    and Zgool, Eyad and Al-Omari, Jafar and Gebreluel, Temesgen Gebremeskel
+    and Abdulkerim, Zekaria Zekeria and Ghirmay, Meron and Beraki, Teklehaimanot
+    and Tuia, Devis and Banc-Prandi, Guilhem},
+  booktitle={Proceedings of the European Conference on Computer Vision (ECCV) Workshop on Marine Vision},
+  year={2026}
 }
 ```
