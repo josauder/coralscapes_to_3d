@@ -202,7 +202,7 @@ def main():
 
 
 def run(args, parser):
-    from coralscapes_utils import Segmenter, check_encoder_access
+    from coralscapes_utils import Segmenter
 
     if args.dense_workspace:
         dense = args.dense_workspace.expanduser().resolve()
@@ -220,8 +220,6 @@ def run(args, parser):
         )
         if len(image_names) < 3:
             parser.error("Add at least three overlapping JPG, PNG, or TIFF photos to the image folder")
-
-    check_encoder_access()
 
     if args.workspace is None:
         base = Path("coralscapes-output").resolve()
