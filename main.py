@@ -1,210 +1,269 @@
-import numpy as np
-import os
-from pathlib import Path
-from colmap_utils import read_cameras_binary, read_images_binary, read_array
-from coralscapes_utils import segment, class_to_id, colors
-from PIL import Image
-from scipy.spatial import cKDTree
-import pandas as pd
-import open3d as o3d
+"""Reconstruct reef photos and export a CoralscapesV2-labeled point cloud."""
+
 import argparse
-
-parser = argparse.ArgumentParser(description="Run GLOMAP on a set of images and project Coralscapes segmentations onto the dense point cloud!")
-parser.add_argument("--images", type=str, help="Path to image directory")
-parser.add_argument("--workspace", type=str, help="Path to workspace directory")
-
-
-def find_end_files(directory,ending='JPG'):
-    end_files = []
-    for root, dirs, files in os.walk(directory):
-        for file in files:
-            if file.endswith(ending):
-                end_files.append(os.path.join(root, file))
-    return end_files
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 
 
-
-
-def depth_to_world(depth_map, intrinsics, extrinsics, model):
-    """
-    Projects a depth map into world coordinates.
-    
-    :param depth_map: 2D numpy array representing depth values
-    :param intrinsics: Intrinsic matrix (3x3)
-    :param extrinsics: Extrinsic matrix (4x4)
-    :param model: COLMAP camera model type
-    :return: Nx3 array of 3D world points
-    """
-    h, w = depth_map.shape
-    
-    # Generate pixel coordinates
-    x, y = np.meshgrid(np.arange(w), np.arange(h))
-    pixels = np.stack((x, y, np.ones_like(x)), axis=-1).reshape(-1, 3).T
-    
-    # Convert to normalized camera coordinates
-    if model in ["PINHOLE", "SIMPLE_PINHOLE"]:
-        inv_intrinsics = np.linalg.inv(intrinsics)
-        cam_coords = inv_intrinsics @ pixels * depth_map.flatten()
-    elif model in ["RADIAL", "SIMPLE_RADIAL"]:
-        f, cx, cy, k1 = intrinsics[:4]  # Extract focal length, principal point, and distortion param
-        x_n = (pixels[0] - cx) / f
-        y_n = (pixels[1] - cy) / f
-        r2 = x_n**2 + y_n**2
-        radial_distortion = 1 + k1 * r2
-        x_n *= radial_distortion
-        y_n *= radial_distortion
-        cam_coords = np.vstack((x_n * depth_map.flatten(), y_n * depth_map.flatten(), depth_map.flatten()))
-    else:
-        raise NotImplementedError(f"Camera model {model} not supported yet.")
-    
-    # Convert to world coordinates
-    cam_coords = np.vstack((cam_coords, np.ones((1, cam_coords.shape[1]))))
-    world_coords = (extrinsics @ cam_coords)[:3].T
-    
-    return world_coords
-
-
-def backproject(depth, K, R, t):
-    h, w = depth.shape
-    i, j = np.meshgrid(np.arange(w), np.arange(h))
-    pixels_hom = np.stack((i, j, np.ones_like(i)), axis=-1)  # (H, W, 3)
-    pixels_cam = np.linalg.inv(K) @ pixels_hom.reshape(-1, 3).T  # (3, H*W)
-    points_cam = pixels_cam * depth.reshape(-1)  # scale rays by depth
-    points_world = R.T @ (points_cam - t.reshape(3, 1))  # World = R^T*(X - t)
-    return points_world.T  # (N, 3)
-
-
-
-def main(base_path):
-    depth_map_dir = os.path.join(base_path, "stereo/depth_maps/")
-    depth_map_paths = sorted(find_end_files(depth_map_dir, ending='geometric.bin'))
-    image_dir = os.path.join(base_path,"images")
-
-
-    # Path to COLMAP output directory
-    model_dir = Path(os.path.join(base_path, "sparse"))
-
-    # Read cameras and images
-    cameras = read_cameras_binary(model_dir / "cameras.bin")
-    images = read_images_binary(model_dir / "images.bin")
-
-
-    intrinsic_params = list(cameras.values())[0].params
-
-    intrinsics = np.array([
-        [intrinsic_params[0], 0, intrinsic_params[2]],
-        [0, intrinsic_params[1], intrinsic_params[3]],
-        [0, 0, 1]
-    ])
-
-    point_cloud_xyz = []
-    point_cloud_rgb = []
-    point_cloud_d2cam = []
-    point_cloud_seg = []
-
+def project_sparse(model_path, images, segment):
+    import numpy as np
+    from PIL import Image
     from tqdm import tqdm
-    for img_id in tqdm(sorted(list(images.keys()))):
-        img = images[img_id]
 
-        R = img.qvec2rotmat()
-        t = img.tvec
-        
-        depth_map = read_array(os.path.join(depth_map_dir, img.name+".geometric.bin"))    
-        
-        pil_image = Image.open(os.path.join(image_dir, img.name))
-        seg = segment(pil_image).reshape(-1)
+    from colmap_utils import read_images_binary, read_points3D_binary
+    from coralscapes_utils import COLORS, EXCLUDED_IDS
 
-        rgb = np.array(pil_image)[:,:,:3].reshape(-1, 3).astype(np.uint8)
-        z = depth_map.reshape(-1)    
-        mask = np.logical_and(z>0, ~np.logical_or(np.logical_or(seg == class_to_id['fish'],seg == class_to_id['background']), seg == class_to_id['human']))
-        pointmap = backproject(depth_map, intrinsics, R, t)
-        
+    views = read_images_binary(model_path / "images.bin")
+    point_cloud = read_points3D_binary(model_path / "points3D.bin")
+    point_ids = np.array(sorted(point_cloud), dtype=np.int64)
+    points = [point_cloud[point_id] for point_id in point_ids]
+    votes = np.zeros((len(points), len(COLORS)), dtype=np.uint32)
+    for image_id in tqdm(sorted(views), desc="Labeling photos"):
+        view = views[image_id]
+        observations = view.point3D_ids >= 0
+        if not observations.any():
+            continue
+        with Image.open(images / view.name) as photo:
+            labels = segment(photo)
+        height, width = labels.shape
+        xy = np.floor(view.xys[observations]).astype(int)
+        x = xy[:, 0].clip(0, width - 1)
+        y = xy[:, 1].clip(0, height - 1)
+        rows = np.searchsorted(point_ids, view.point3D_ids[observations])
+        np.add.at(votes, (rows, labels[y, x]), 1)
 
-        if img_id == 1:
-            point_cloud_xyz = pointmap[mask].astype(np.float32)
-            point_cloud_rgb = rgb[mask]
-            point_cloud_d2cam = z[mask]
-            point_cloud_seg = seg[mask]
+    # Class 0 is the checkpoint's ignore label and does not get a vote.
+    classes = votes[:, 1:].argmax(axis=1) + 1
+    keep = (votes[:, 1:].sum(axis=1) > 0) & ~np.isin(classes, EXCLUDED_IDS)
+    return np.array([point.xyz for point in points])[keep], np.array(
+        [point.rgb for point in points], dtype=np.uint8,
+    )[keep], classes[keep]
+
+
+def project_dense(dense, segment):
+    import numpy as np
+    from PIL import Image
+    from scipy.spatial import cKDTree
+    from tqdm import tqdm
+
+    from colmap_utils import read_array, read_cameras_binary, read_images_binary
+    from coralscapes_utils import EXCLUDED_IDS
+
+    cameras = read_cameras_binary(dense / "sparse" / "cameras.bin")
+    images = read_images_binary(dense / "sparse" / "images.bin")
+    depth_dir = dense / "stereo" / "depth_maps"
+    xyz = np.empty((0, 3), dtype=np.float32)
+    rgb = np.empty((0, 3), dtype=np.uint8)
+    classes = np.empty(0, dtype=np.uint8)
+    depths = np.empty(0, dtype=np.float32)
+    found_depth_map = False
+
+    for image_id in tqdm(sorted(images), desc="Projecting labels onto depth maps"):
+        view = images[image_id]
+        depth_path = depth_dir / (view.name + ".geometric.bin")
+        if not depth_path.is_file():
+            continue
+        found_depth_map = True
+        depth = read_array(depth_path)
+        height, width = depth.shape
+        with Image.open(dense / "images" / view.name) as photo:
+            photo = photo.convert("RGB").resize((width, height), Image.Resampling.BILINEAR)
+            labels = segment(photo)
+
+        y, x = np.where(np.isfinite(depth) & (depth > 0) & ~np.isin(labels, EXCLUDED_IDS))
+        if not x.size:
+            continue
+        z = depth[y, x]
+        camera = cameras[view.camera_id]
+        if camera.model == "PINHOLE":
+            fx, fy, cx, cy = camera.params
+        elif camera.model == "SIMPLE_PINHOLE":
+            fx, cx, cy = camera.params
+            fy = fx
         else:
-            # Make sure we don't have duplicate points     
-            tree = cKDTree(point_cloud_xyz, balanced_tree = False)
-            
-            # Identify already present points
-            distances, indices = tree.query(pointmap[mask].astype(np.float32))
-            already_present = (distances<10e-3)
-            already_present_indices = indices[already_present]
-            
-            # For points already present, check if they are closer to camera from the current view
-            distances_of_already_present_indices = point_cloud_d2cam[already_present_indices]        
-            distances_of_current_indices = z[mask][already_present]
-            seg_of_current_indices = seg[mask][already_present]
-            rgb_of_current_indices = rgb[mask][already_present]
+            raise RuntimeError(f"Expected an undistorted pinhole camera for {view.name}.")
+        # COLMAP image coordinates locate the top-left pixel at (0.5, 0.5).
+        u = (x + 0.5) * camera.width / width
+        v = (y + 0.5) * camera.height / height
+        camera_points = np.column_stack(((u - cx) * z / fx, (v - cy) * z / fy, z))
+        world_points = ((camera_points - view.tvec) @ view.qvec2rotmat()).astype(np.float32)
+        image_colors = np.asarray(photo)[y, x]
+        image_classes = labels[y, x]
 
-            # If they are closer, replace their d2cam, rgb, and segmentation
-            better = distances_of_already_present_indices>distances_of_current_indices
-            point_cloud_d2cam[already_present_indices][better] = distances_of_current_indices[better]
-            point_cloud_seg[already_present_indices][better] = seg_of_current_indices[better]
-            point_cloud_rgb[already_present_indices][better] = rgb_of_current_indices[better]
-            
-            # Add all points that are not already present!
-            not_present = ~already_present
-            point_cloud_xyz = np.concatenate([point_cloud_xyz, pointmap[mask][not_present].astype(np.float32)])
-            point_cloud_rgb = np.concatenate([point_cloud_rgb, rgb[mask][not_present]])
-            point_cloud_d2cam = np.concatenate([point_cloud_d2cam, z[mask][not_present]])
-            point_cloud_seg = np.concatenate([point_cloud_seg, seg[mask][not_present]])
-        
+        if len(xyz):
+            distances, neighbors = cKDTree(xyz, balanced_tree=False).query(world_points)
+            new_points = distances >= 0.01
+            better = np.flatnonzero(~new_points & (z < depths[neighbors]))
+            # Several pixels can match one point. Keep the closest observation.
+            closest_first = better[np.argsort(z[better], kind="stable")]
+            _, first = np.unique(neighbors[closest_first], return_index=True)
+            source = closest_first[first]
+            target = neighbors[source]
+            depths[target] = z[source]
+            rgb[target] = image_colors[source]
+            classes[target] = image_classes[source]
+        else:
+            new_points = slice(None)
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(point_cloud_xyz)
-    _, ind = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=1.0)
-    _, ind2 = pcd.remove_radius_outlier(nb_points=20, radius=0.04)
-    ind_combined = np.intersect1d(ind, ind2)
-        
-    point_cloud_seg_rgb = np.zeros((point_cloud_seg.shape[0], 3), dtype=np.uint8)
-    for k,v in colors.items():
-        point_cloud_seg_rgb[point_cloud_seg==k] = v
+        xyz = np.concatenate((xyz, world_points[new_points]))
+        rgb = np.concatenate((rgb, image_colors[new_points]))
+        classes = np.concatenate((classes, image_classes[new_points]))
+        depths = np.concatenate((depths, z[new_points]))
 
-    df_inliers = pd.DataFrame({
-        "x":(point_cloud_xyz)[:,0],
-        "y":(point_cloud_xyz)[:,1],
-        "z":(point_cloud_xyz)[:,2],
-        "r":(point_cloud_rgb)[:,0],
-        "g":(point_cloud_rgb)[:,1],
-        "b":(point_cloud_rgb)[:,2],
-        "r_seg":(point_cloud_seg_rgb)[:,0],
-        "g_seg":(point_cloud_seg_rgb)[:,1],
-        "b_seg":(point_cloud_seg_rgb)[:,2],
-        "r_combined":(point_cloud_rgb)[:,0]//2 + (point_cloud_seg_rgb)[:,0]//2,
-        "g_combined":(point_cloud_rgb)[:,1]//2 + (point_cloud_seg_rgb)[:,1]//2,
-        "b_combined":(point_cloud_rgb)[:,2]//2 + (point_cloud_seg_rgb)[:,2]//2,
-    }).iloc[ind_combined].sample(frac=0.1).reset_index(drop=True)
+    if not found_depth_map:
+        raise RuntimeError(f"No geometric depth maps were found in {depth_dir}.")
 
-    df_inliers.to_csv(os.path.join(base_path,"point_cloud.csv"), index=False)
+    if len(xyz) > 20:
+        tree = cKDTree(xyz)
+        mean_distances = np.empty(len(xyz))
+        for start in range(0, len(xyz), 50_000):
+            batch = slice(start, start + 50_000)
+            distances, _ = tree.query(xyz[batch], k=21)
+            mean_distances[batch] = distances[:, 1:].mean(axis=1)
+        cutoff = mean_distances.mean() + mean_distances.std(ddof=1)
+        statistical = np.flatnonzero(mean_distances <= cutoff)
+        neighbors = tree.query_ball_point(xyz[statistical], r=0.04, return_length=True)
+        inliers = statistical[neighbors > 20]
+        if not inliers.size:
+            # The radius threshold depends on the reconstruction's arbitrary scale.
+            inliers = statistical
+
+        # Keep the original 10% sample of the filtered dense cloud.
+        sample = np.random.default_rng(0).choice(
+            inliers, size=max(1, round(0.1 * len(inliers))), replace=False,
+        )
+        xyz, rgb, classes = xyz[sample], rgb[sample], classes[sample]
+
+    return xyz, rgb, classes
 
 
-if __name__ == '__main__':
+def export_cloud(folder, xyz, rgb, classes):
+    import csv
+
+    import numpy as np
+
+    from coralscapes_utils import COLORS, ID_TO_LABEL
+
+    if not len(xyz):
+        raise RuntimeError("No reef points remained after applying the CoralscapesV2 labels.")
+
+    semantic_rgb = COLORS[classes]
+    vertices = np.empty(len(xyz), dtype=[("position", "<f8", 3), ("rgb", "u1", 3)])
+    vertices["position"] = xyz
+    vertices["rgb"] = semantic_rgb
+    ply = folder / "point_cloud.ply"
+    with ply.open("wb") as file:
+        file.write((
+            "ply\nformat binary_little_endian 1.0\n"
+            f"element vertex {len(vertices)}\n"
+            "property double x\nproperty double y\nproperty double z\n"
+            "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+        ).encode("ascii"))
+        vertices.tofile(file)
+
+    columns = (
+        "x", "y", "z", "r", "g", "b", "r_seg", "g_seg", "b_seg",
+        "r_combined", "g_combined", "b_combined", "class_id", "class_name",
+    )
+    combined_rgb = (rgb.astype(np.uint16) + semantic_rgb) // 2
+    with (folder / "point_cloud.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(columns)
+        writer.writerows(
+            (*point, *original, *semantic, *combined, class_id, ID_TO_LABEL[class_id])
+            for point, original, semantic, combined, class_id
+            in zip(xyz, rgb, semantic_rgb, combined_rgb, classes, strict=True)
+        )
+    print(f"Saved {len(xyz):,} labeled points. Open this file in CloudCompare or MeshLab:", flush=True)
+    print(ply)
+    print(f"CSV with colors and class names: {folder / 'point_cloud.csv'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--images", type=Path, help="folder containing overlapping reef photos")
+    source.add_argument("--dense-workspace", type=Path, help="existing COLMAP dense folder with geometric depth maps")
+    parser.add_argument("--workspace", type=Path, help="output folder (default: a new folder under coralscapes-output)")
+    parser.add_argument("--mode", choices=("auto", "dense", "sparse"), default="auto",
+                        help="reconstruct densely when a GPU-enabled COLMAP is available (default: auto)")
+    parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto",
+                        help="device for CoralscapesV2 inference (default: auto)")
+    parser.add_argument("--colmap", type=Path, help="path to an installed GPU-enabled COLMAP executable")
     args = parser.parse_args()
-    image_path = args.images
-    workspace_path = args.workspace
-    database_path = os.path.join(workspace_path, "database.db")
-    os.makedirs(workspace_path,exist_ok=True)
 
-    os.system("colmap feature_extractor --ImageReader.camera_model RADIAL --image_path "+image_path+" --database_path "+database_path+" --ImageReader.single_camera 1")
-    os.system("colmap exhaustive_matcher --database_path "+database_path)
-    os.system("glomap mapper --database_path "+database_path+" --image_path "+image_path+" --output_path "+os.path.join(workspace_path, "sparse"))
-    os.system("colmap image_undistorter \
-        --image_path "+image_path+" \
-        --input_path "+os.path.join(workspace_path, "sparse/0")+" \
-        --output_path "+os.path.join(workspace_path, "dense")+" \
-        --output_type COLMAP \
-        --max_image_size 2000")
-    os.system("colmap patch_match_stereo \
-        --workspace_path "+os.path.join(workspace_path, "dense")+" \
-        --workspace_format COLMAP \
-        --PatchMatchStereo.cache_size 64 \
-        --PatchMatchStereo.filter true \
-        --PatchMatchStereo.window_step 2 \
-        --PatchMatchStereo.geom_consistency true")
-    
-    main(os.path.join(workspace_path,"dense"))
+    try:
+        run(args, parser)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Error: {error}\n")
 
+
+def run(args, parser):
+    from coralscapes_utils import Segmenter, check_encoder_access
+
+    if args.dense_workspace:
+        dense = args.dense_workspace.expanduser().resolve()
+        if args.mode == "sparse":
+            parser.error("--dense-workspace requires --mode auto or dense")
+        if not (dense / "stereo" / "depth_maps").is_dir():
+            parser.error("Choose a COLMAP dense folder containing stereo/depth_maps")
+    else:
+        images = args.images.expanduser().resolve()
+        if not images.is_dir():
+            parser.error(f"Image folder does not exist: {images}")
+        image_names = sorted(
+            path.relative_to(images).as_posix() for path in images.rglob("*")
+            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+        )
+        if len(image_names) < 3:
+            parser.error("Add at least three overlapping JPG, PNG, or TIFF photos to the image folder")
+
+    check_encoder_access()
+
+    if args.workspace is None:
+        base = Path("coralscapes-output").resolve()
+        base.mkdir(exist_ok=True)
+        workspace = Path(tempfile.mkdtemp(prefix="reef-", dir=base))
+    else:
+        workspace = args.workspace.expanduser().resolve()
+        workspace.mkdir(parents=True, exist_ok=True)
+    print(f"Output folder: {workspace}", flush=True)
+
+    if args.dense_workspace:
+        output = workspace / "labeled"
+        output.mkdir()
+        points = project_dense(dense, Segmenter(args.device))
+    else:
+        # Keep native COLMAP and PyTorch in separate processes because their
+        # wheels can load incompatible OpenMP runtimes.
+        command = [
+            sys.executable, str(Path(__file__).with_name("reconstruction.py")),
+            str(images), str(workspace), args.mode,
+        ]
+        if sys.platform == "linux":
+            import torch
+
+            if torch.cuda.is_available():
+                command.append("--cuda")
+        if args.colmap:
+            command += ["--colmap", str(args.colmap.expanduser().resolve())]
+        result = subprocess.run(command, input=json.dumps(image_names), text=True)
+        if result.returncode:
+            raise SystemExit(result.returncode)
+
+        dense = workspace / "dense"
+        if dense.is_dir():
+            output = dense
+            points = project_dense(output, Segmenter(args.device))
+        else:
+            output = workspace / "sparse"
+            model_path = output / (output / "selected_model.txt").read_text(encoding="utf-8")
+            points = project_sparse(model_path, images, Segmenter(args.device))
+    export_cloud(output, *points)
+
+
+if __name__ == "__main__":
+    main()

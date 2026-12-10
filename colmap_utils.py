@@ -566,18 +566,11 @@ def rotmat2qvec(R):
 
 def read_array(path):
     with open(path, "rb") as fid:
-        width, height, channels = np.genfromtxt(
-            fid, delimiter="&", max_rows=1, usecols=(0, 1, 2), dtype=int
-        )
-        fid.seek(0)
-        num_delimiter = 0
-        byte = fid.read(1)
-        while True:
-            if byte == b"&":
-                num_delimiter += 1
-                if num_delimiter >= 3:
-                    break
-            byte = fid.read(1)
-        array = np.fromfile(fid, np.float32)
-    array = array.reshape((width, height, channels), order="F")
-    return np.transpose(array, (1, 0, 2)).squeeze()
+        header = fid.read(128).split(b"&", 3)
+        if len(header) != 4 or not all(field.isdigit() for field in header[:3]):
+            raise ValueError(f"Invalid COLMAP depth map header in {path}")
+        width, height, channels = map(int, header[:3])
+        fid.seek(sum(len(field) + 1 for field in header[:3]))
+        array = np.fromfile(fid, dtype="<f4", count=width * height * channels)
+    array = array.reshape((width, height, channels), order="F").transpose(1, 0, 2)
+    return array[:, :, 0] if channels == 1 else array
