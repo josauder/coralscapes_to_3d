@@ -1,16 +1,14 @@
-"""CoralscapesV2 ViT-L inference and the official legacy 39-class palette."""
+"""CoralscapesV2 SegFormer inference and the official legacy 39-class palette."""
 
 from functools import lru_cache
-import importlib.util
 import json
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-MODEL_ID = "EPFL-ECEO/coralscapesv2-dinov3-vitl-lora-dpt"
-MODEL_REVISION = "4256e2c9b5df59b26540a1603b2133e42d0c221b"
-ENCODER_ID = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+MODEL_ID = "EPFL-ECEO/segformer-b5-finetuned-coralscapesv2-1024-1024"
+MODEL_REVISION = "c61183ec41b40a660491ea90babf54ff40b673dd"
 
 METADATA = Path(__file__).parent / "labels"
 ID_TO_LABEL = {
@@ -31,27 +29,11 @@ class_to_id = LABEL_TO_ID
 id_to_class = ID_TO_LABEL
 colors = {class_id: COLORS[class_id] for class_id in ID_TO_LABEL}
 
-ACCESS_HELP = (
-    f"Request access at https://huggingface.co/{ENCODER_ID}, "
-    "then run `uv run --locked hf auth login` using a token with read access."
-)
-
-
-def check_encoder_access():
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import GatedRepoError
-
-    try:
-        hf_hub_download(ENCODER_ID, "config.json")
-    except GatedRepoError as error:
-        raise RuntimeError(ACCESS_HELP) from error
-
 
 class Segmenter:
     def __init__(self, device="auto"):
         import torch
-        from huggingface_hub import hf_hub_download
-        from huggingface_hub.errors import GatedRepoError
+        from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
 
         if device == "auto":
             if torch.cuda.is_available():
@@ -64,40 +46,32 @@ class Segmenter:
               or (device == "mps" and not torch.backends.mps.is_available())):
             raise RuntimeError(f"PyTorch cannot use {device.upper()} here. Try --device cpu.")
 
-        print(f"Loading the CoralscapesV2 ViT-L model on {device.upper()}...", flush=True)
-        try:
-            for filename in ("config.json", "preprocessor_config.json", "coralscapes_hub_model.py"):
-                hf_hub_download(MODEL_ID, filename, revision=MODEL_REVISION)
-            root = Path(hf_hub_download(MODEL_ID, "model.safetensors", revision=MODEL_REVISION)).parent
-            spec = importlib.util.spec_from_file_location(
-                "coralscapes_hub_model", root / "coralscapes_hub_model.py",
-            )
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self.model = module.Dinov3DPTSegmenter.from_pretrained(root).to(device).eval()
-        except (GatedRepoError, OSError) as error:
-            if isinstance(error, GatedRepoError) or "gated repo" in str(error).lower():
-                raise RuntimeError(ACCESS_HELP) from error
-            raise
+        print(f"Loading CoralscapesV2 SegFormer on {device.upper()}...", flush=True)
+        self.processor = AutoImageProcessor.from_pretrained(
+            MODEL_ID, revision=MODEL_REVISION, backend="pil",
+            do_resize=True, size={"height": 768, "width": 1376},
+        )
+        self.model = SegformerForSemanticSegmentation.from_pretrained(
+            MODEL_ID, revision=MODEL_REVISION,
+        ).to(device).eval()
+        if self.model.config.num_labels != len(COLORS):
+            raise RuntimeError("The checkpoint does not match the legacy 39-class palette.")
 
         self.device = device
         self.torch = torch
 
     def __call__(self, image, do_not_predict_background=False):
-        # Match the checkpoint's published single-pass resolution, then resize
-        # the class IDs with nearest-neighbor sampling for projection.
-        resized = image.convert("RGB").resize((1376, 768), Image.Resampling.BILINEAR)
-        pixels = self.model.processor(
-            images=resized, return_tensors="pt", do_resize=False,
-        )["pixel_values"].to(self.device)
+        inputs = self.processor(image.convert("RGB"), return_tensors="pt").to(self.device)
         with self.torch.inference_mode():
-            logits = self.model(pixels)
-            if logits.shape[1] != len(COLORS):
-                raise RuntimeError("The checkpoint does not match the legacy 39-class palette.")
+            outputs = self.model(**inputs)
             if do_not_predict_background:
-                logits[:, LABEL_TO_ID["background"]] = -self.torch.inf
-            mask = logits.argmax(dim=1)[0].to(self.torch.uint8).cpu().numpy()
-        return np.asarray(Image.fromarray(mask).resize(image.size, Image.Resampling.NEAREST))
+                outputs.logits[:, LABEL_TO_ID["background"]] = outputs.logits.amin() - 1
+            # Upsample the logits at inference resolution to bound memory on large photos.
+            labels = self.processor.post_process_semantic_segmentation(
+                outputs, target_sizes=[inputs.pixel_values.shape[-2:]],
+            )[0]
+        mask = Image.fromarray(labels.to(self.torch.uint8).cpu().numpy())
+        return np.asarray(mask.resize(image.size, Image.Resampling.NEAREST))
 
 
 @lru_cache(maxsize=1)
